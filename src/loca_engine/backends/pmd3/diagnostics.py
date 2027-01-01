@@ -3,9 +3,9 @@
 Split in two so the backend can drive them around a single, reused RSD tunnel:
 
 * :func:`lockdown_checks` — connected / trusted / Developer Mode / DDI (no tunnel).
-* :func:`probe_dvt` — RSD tunnel + Location Simulation, using an *existing* tunnel
-  endpoint (never starts its own — starting a second native tunnel conflicts with the
-  one the backend already holds).
+* :func:`probe_location_simulation` — opens (and closes) a Location Simulation channel
+  over the backend's *existing* tunnel RSD (never starts its own — starting a second
+  native tunnel conflicts with the one the backend already holds).
 
 Each check is an explicit :class:`DiagnosticCheck` with a status and, when not OK, a
 short remedy. Raw exception strings are never surfaced.
@@ -13,15 +13,21 @@ short remedy. Raw exception strings are never surfaced.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 from pymobiledevice3.services.mobile_image_mounter import PersonalizedImageMounter
 from pymobiledevice3.usbmux import list_devices as usbmux_list_devices
 
 from ...domain.models import DiagnosticCheck, DiagnosticStatus
 
 logger = logging.getLogger(__name__)
+
+LOCATION_PROBE_TIMEOUT_S = 12.0
 
 
 def _ok(id: str, title: str, detail: str | None = None) -> DiagnosticCheck:
@@ -104,9 +110,11 @@ async def _append_developer_checks(lockdown, checks: list[DiagnosticCheck]) -> N
                 )
             )
 
+    # Close the mounter's own service connection too (closing lockdown doesn't): a leaked
+    # one makes the next image-mounter request hang while a location session is live.
     try:
-        mounter = PersonalizedImageMounter(lockdown)
-        mounted = await mounter.is_image_mounted(mounter.IMAGE_TYPE)
+        async with PersonalizedImageMounter(lockdown) as mounter:
+            mounted = await mounter.is_image_mounted(mounter.IMAGE_TYPE)
     except Exception as exc:  # noqa: BLE001
         checks.append(
             _unknown("ddi_mounted", "Developer Disk Image ready", f"could not determine: {exc}")
@@ -159,16 +167,41 @@ def tunnel_unavailable_checks(detail: str) -> list[DiagnosticCheck]:
     ]
 
 
-def services_ok_checks() -> list[DiagnosticCheck]:
-    """RSD tunnel + Location Simulation are ready.
+def rsd_tunnel_ok_check() -> DiagnosticCheck:
+    return _ok("rsd_tunnel", "RSD tunnel available")
 
-    We do *not* open a throwaway DVT LocationSimulation connection here: opening and
-    closing a second DVT channel on the shared native tunnel proved unreliable (it can
-    hang). Once the tunnel is up and the Developer Disk Image is mounted, location
-    simulation is available — it is actually verified when a teleport runs (which has
-    its own timeout + fresh-tunnel retry).
-    """
+
+def services_ok_checks(location_detail: str | None = None) -> list[DiagnosticCheck]:
+    """RSD tunnel + Location Simulation are ready (e.g. proven by a live session)."""
     return [
-        _ok("rsd_tunnel", "RSD tunnel available"),
-        _ok("location_simulation", "Location Simulation available", "verified on teleport"),
+        rsd_tunnel_ok_check(),
+        _ok("location_simulation", "Location Simulation available", location_detail),
     ]
+
+
+async def probe_location_simulation(
+    rsd: RemoteServiceDiscoveryService, *, timeout: float = LOCATION_PROBE_TIMEOUT_S
+) -> DiagnosticCheck:
+    """Check 6: actually open a Location Simulation channel over ``rsd``, then close it.
+
+    No location is sent. A tunnel alone does not prove the channel opens (iOS 27 refused
+    it while the tunnel looked fine), so Doctor must not report OK without this.
+    """
+    title = "Location Simulation available"
+    remedy = (
+        "Unlock the iPhone and keep it unlocked; make sure Developer Mode is on and the "
+        "Developer Disk Image is mounted, then re-run Connection Doctor."
+    )
+
+    async def _open_and_close() -> None:
+        async with DvtProvider(rsd) as dvt, LocationSimulation(dvt):
+            pass
+
+    try:
+        await asyncio.wait_for(_open_and_close(), timeout)
+    except TimeoutError:
+        return _fail("location_simulation", title, "timed out opening the location channel", remedy)
+    except Exception as exc:  # noqa: BLE001 - never surface raw library errors
+        logger.warning("location simulation probe failed: %r", exc)
+        return _fail("location_simulation", title, "could not open the location channel", remedy)
+    return _ok("location_simulation", title, "channel opened")

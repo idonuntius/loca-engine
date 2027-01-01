@@ -20,12 +20,14 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+
 from ...domain.errors import EngineError, EngineErrorCode
 from ...domain.models import DeviceSummary, DiagnosticCheck, DiagnosticStatus
 from . import devices as devices_mod
 from . import diagnostics as diag
 from .session import LocationSession
-from .tunnel import NativeTunnel, RsdEndpoint
+from .tunnel import NativeTunnel
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +39,7 @@ class Pmd3Backend:
         self._lock = asyncio.Lock()
         self._active_udid: str | None = None
         self._tunnel: NativeTunnel | None = None
-        self._endpoint: RsdEndpoint | None = None
+        self._rsd: RemoteServiceDiscoveryService | None = None
         self._session: LocationSession | None = None
 
     async def list_devices(self) -> list[DeviceSummary]:
@@ -94,12 +96,12 @@ class Pmd3Backend:
         """Open a DVT session, reusing the tunnel then retrying on a fresh one."""
         last_error: EngineError | None = None
         for force_fresh in (False, True):
-            endpoint = await self._ensure_tunnel_locked(udid, force_fresh=force_fresh)
-            session = LocationSession(endpoint)
+            rsd = await self._ensure_tunnel_locked(udid, force_fresh=force_fresh)
+            session = LocationSession(rsd)
             try:
                 await session.start()
                 self._session = session
-                logger.info("session started udid=%s rsd=%s:%s", udid, endpoint.host, endpoint.port)
+                logger.info("session started udid=%s", udid)
                 return
             except EngineError as exc:
                 last_error = exc
@@ -110,38 +112,50 @@ class Pmd3Backend:
         )
 
     async def _tunnel_checks_locked(self, udid: str) -> list[DiagnosticCheck]:
-        """Doctor checks 5–6: make sure a tunnel is available (reuse, else start one).
+        """Doctor checks 5–6: a tunnel (reuse, else start one) and a Location Simulation
+        channel that actually opens over it.
 
-        Does not open a DVT channel — see :func:`diagnostics.services_ok_checks`. If a
-        live session exists the tunnel is already proven good.
+        If a live session exists, both are already proven good. Otherwise the channel is
+        opened and closed once (no location is sent); a failure is retried on a fresh
+        tunnel, mirroring :meth:`_start_session_locked`, so Doctor only reports OK when a
+        teleport would get a channel too.
         """
         if self._session is not None and self._active_udid == udid:
-            return diag.services_ok_checks()
-        try:
-            await self._ensure_tunnel_locked(udid, force_fresh=False)
-        except EngineError:
+            return diag.services_ok_checks("in use by the active simulation")
+        last_check = None
+        for force_fresh in (False, True):
             try:
-                await self._ensure_tunnel_locked(udid, force_fresh=True)
+                rsd = await self._ensure_tunnel_locked(udid, force_fresh=force_fresh)
             except EngineError as exc:
-                return diag.tunnel_unavailable_checks(exc.message)
-        return diag.services_ok_checks()
+                if force_fresh:
+                    return diag.tunnel_unavailable_checks(exc.message)
+                continue
+            last_check = await diag.probe_location_simulation(rsd)
+            if last_check.status is DiagnosticStatus.OK:
+                return [diag.rsd_tunnel_ok_check(), last_check]
+            logger.warning("location simulation probe failed (fresh=%s)", force_fresh)
+            await self._teardown_tunnel_locked()
+        assert last_check is not None
+        return [diag.rsd_tunnel_ok_check(), last_check]
 
-    async def _ensure_tunnel_locked(self, udid: str, *, force_fresh: bool) -> RsdEndpoint:
+    async def _ensure_tunnel_locked(
+        self, udid: str, *, force_fresh: bool
+    ) -> RemoteServiceDiscoveryService:
         if (
             not force_fresh
             and self._tunnel is not None
             and self._tunnel.alive
             and self._active_udid == udid
         ):
-            assert self._endpoint is not None
-            return self._endpoint
+            assert self._rsd is not None
+            return self._rsd
         await self._teardown_locked()
         tunnel = NativeTunnel(udid)
-        endpoint = await tunnel.start()
+        rsd = await tunnel.start()
         self._tunnel = tunnel
-        self._endpoint = endpoint
+        self._rsd = rsd
         self._active_udid = udid
-        return endpoint
+        return rsd
 
     async def _close_session_locked(self) -> None:
         if self._session is not None:
@@ -155,7 +169,7 @@ class Pmd3Backend:
         if self._tunnel is not None:
             await self._tunnel.stop()
             self._tunnel = None
-        self._endpoint = None
+        self._rsd = None
         self._active_udid = None
 
     async def _teardown_locked(self) -> None:

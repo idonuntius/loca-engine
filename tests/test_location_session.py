@@ -6,7 +6,6 @@ import pytest
 
 from loca_engine.backends.pmd3 import session as session_mod
 from loca_engine.backends.pmd3.session import LocationSession
-from loca_engine.backends.pmd3.tunnel import RsdEndpoint
 
 INTERVAL = 0.05
 
@@ -43,10 +42,9 @@ class _FakeSimulation(_FakeContext):
 @pytest.fixture
 async def started(monkeypatch: pytest.MonkeyPatch):
     _FakeSimulation.instances.clear()
-    monkeypatch.setattr(session_mod, "RemoteServiceDiscoveryService", _FakeContext)
     monkeypatch.setattr(session_mod, "DvtProvider", _FakeContext)
     monkeypatch.setattr(session_mod, "LocationSimulation", _FakeSimulation)
-    session = LocationSession(RsdEndpoint("::1", 1), keepalive_interval=INTERVAL)
+    session = LocationSession(object(), keepalive_interval=INTERVAL)
     await session.start()
     yield session, _FakeSimulation.instances[0]
     await session.stop()

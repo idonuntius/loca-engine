@@ -180,9 +180,9 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     raw = sys.argv[1:] if argv is None else argv
     # Multi-call entry. A frozen (PyInstaller) build has no external
-    # `python -m pymobiledevice3` to shell out to — `sys.executable` is this binary —
-    # so tunnel.py re-invokes us as `loca-engine pmd3 <args...>`; dispatch those
-    # straight into the bundled pymobiledevice3 CLI (its `__main__`).
+    # `python -m pymobiledevice3` — `sys.executable` is this binary — so any shell-out to
+    # pymobiledevice3 (and manual debugging) goes through `loca-engine pmd3 <args...>`,
+    # dispatched straight into the bundled pymobiledevice3 CLI (its `__main__`).
     if raw and raw[0] == "pmd3":
         import runpy
 

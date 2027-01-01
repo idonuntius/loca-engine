@@ -8,6 +8,8 @@ We keep it open inside a single dedicated asyncio task (an "actor") that owns th
 ``async with`` scope. Callers submit commands over a queue; the actor guarantees the
 channel is torn down correctly (via ``__aexit__``) even on cancellation or error. This
 avoids juggling ``__aenter__``/``__aexit__`` by hand across many request handlers.
+The RSD connection itself belongs to the :class:`~.tunnel.NativeTunnel`; the session only
+opens (and closes) the DVT channel on top of it.
 
 A single send produces a single CoreLocation fix, which then ages. Apps that skip stale
 fixes (e.g. Flutter's ``location`` plugin drops fixes older than 15 s) would never see a
@@ -27,7 +29,6 @@ from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
 from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 
 from ...domain.errors import EngineError, EngineErrorCode
-from .tunnel import RsdEndpoint
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +46,12 @@ class LocationSession:
     """Owns an open LocationSimulation channel for one device."""
 
     def __init__(
-        self, endpoint: RsdEndpoint, *, keepalive_interval: float = KEEPALIVE_INTERVAL_S
+        self,
+        rsd: RemoteServiceDiscoveryService,
+        *,
+        keepalive_interval: float = KEEPALIVE_INTERVAL_S,
     ) -> None:
-        self._endpoint = endpoint
+        self._rsd = rsd
         self._keepalive_interval = keepalive_interval
         self._queue: asyncio.Queue[_SetCommand | None] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
@@ -58,7 +62,7 @@ class LocationSession:
         self._ready = loop.create_future()
         self._task = asyncio.create_task(self._run(), name="loca-location-session")
         try:
-            # Bound the RSD connect so a stale tunnel can't hang the request.
+            # Bound the DVT connect so a stale tunnel can't hang the request.
             await asyncio.wait_for(asyncio.shield(self._ready), timeout)
         except TimeoutError:
             self._task.cancel()
@@ -93,8 +97,7 @@ class LocationSession:
     async def _run(self) -> None:
         assert self._ready is not None
         try:
-            rsd = RemoteServiceDiscoveryService((self._endpoint.host, self._endpoint.port))
-            async with rsd, DvtProvider(rsd) as dvt, LocationSimulation(dvt) as sim:
+            async with DvtProvider(self._rsd) as dvt, LocationSimulation(dvt) as sim:
                 if not self._ready.done():
                     self._ready.set_result(None)
                 await self._serve(sim)
